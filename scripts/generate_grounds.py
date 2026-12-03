@@ -7,11 +7,14 @@ import argparse
 import html
 import json
 import math
+import re
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parent.parent
 STADIUMS_PATH = ROOT / "web" / "stadiums.json"
+APP_JS_PATH = ROOT / "web" / "app.js"
 GROUNDS_DIR = ROOT / "web" / "grounds"
 SITEMAP_PATH = ROOT / "web" / "sitemap.xml"
 SITE_ORIGIN = "https://bat-checker.netlify.app"
@@ -64,6 +67,76 @@ def has_value(value: object) -> bool:
     if value is None:
         return False
     return str(value).strip() != ""
+
+
+def js_uri_component(value: str) -> str:
+    """Match JavaScript encodeURIComponent (RFC 3986 subset)."""
+    return quote(value, safe="-_.!~*'()")
+
+
+def load_rakuten_affiliate_id() -> str:
+    text = APP_JS_PATH.read_text(encoding="utf-8")
+    match = re.search(r'const\s+RAKUTEN_AFFILIATE_ID\s*=\s*"([^"]*)"', text)
+    if not match:
+        raise SystemExit("web/app.js から RAKUTEN_AFFILIATE_ID を読み取れません。")
+    return match.group(1)
+
+
+def rakuten_url(affiliate_id: str, keyword: str) -> str:
+    search = f"https://search.rakuten.co.jp/search/mall/{js_uri_component(keyword)}/"
+    return (
+        f"https://hb.afl.rakuten.co.jp/hgc/{js_uri_component(affiliate_id)}/"
+        f"?pc={js_uri_component(search)}"
+    )
+
+
+def rakuten_link_html(affiliate_id: str, keyword: str, link_text: str, class_name: str) -> str:
+    href = html.escape(rakuten_url(affiliate_id, keyword), quote=True)
+    return (
+        f'<a class="{class_name}" href="{href}" target="_blank" '
+        f'rel="noopener noreferrer sponsored">{html.escape(link_text)}</a>'
+    )
+
+
+def modal_rakuten_primary(shown: str) -> tuple[str, str] | None:
+    """Same keywords/text as web/app.js modalRakutenLinks."""
+    if shown == "allowed":
+        return ("軟式 ウレタンバット", "高反発バットを見る")
+    if shown == "prohibited":
+        return ("軟式 金属バット", "金属バットを見る")
+    return None
+
+
+def affiliate_headings(shown: str) -> str | None:
+    if shown == "allowed":
+        return "この球場で使えるウレタンバット"
+    if shown == "prohibited":
+        return "この球場で使えるバット（ウレタン不可）"
+    return None
+
+
+def affiliate_block(shown: str, affiliate_id: str) -> str:
+    if not affiliate_id:
+        return ""
+    heading = affiliate_headings(shown)
+    primary = modal_rakuten_primary(shown)
+    if not heading or not primary:
+        return ""
+    primary_keyword, primary_text = primary
+    wood_keyword, wood_text = "軟式 木製バット", "木製バット"
+    links = (
+        f'<p class="gear-inline">'
+        f"{rakuten_link_html(affiliate_id, primary_keyword, primary_text, 'gear-primary')} "
+        f"{rakuten_link_html(affiliate_id, wood_keyword, wood_text, 'gear-text')}"
+        f"</p>"
+    )
+    return (
+        f'<section class="block affiliate-block">'
+        f'<p class="affiliate-disclosure">広告（楽天アフィリエイト）</p>'
+        f"<h2>{html.escape(heading)}</h2>"
+        f"{links}"
+        f"</section>"
+    )
 
 
 def load_stadiums() -> list[dict]:
@@ -190,12 +263,14 @@ def nearby_item(dist: float, row: dict, link_ids: set[int]) -> str:
     return f'<li>{text}</li>'
 
 
-def write_ground_page(stadium: dict, rows: list[dict], link_ids: set[int]) -> Path:
+def write_ground_page(
+    stadium: dict, rows: list[dict], link_ids: set[int], affiliate_id: str
+) -> Path:
     stadium_id = int(stadium["id"])
     out_dir = GROUNDS_DIR / str(stadium_id)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "index.html"
-    out_path.write_text(render_page(stadium, rows, link_ids), encoding="utf-8")
+    out_path.write_text(render_page(stadium, rows, link_ids, affiliate_id), encoding="utf-8")
     return out_path
 
 
@@ -224,7 +299,7 @@ def write_sitemap(rows: list[dict]) -> None:
     SITEMAP_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def render_page(stadium: dict, rows: list[dict], link_ids: set[int]) -> str:
+def render_page(stadium: dict, rows: list[dict], link_ids: set[int], affiliate_id: str) -> str:
     shown = pin_status(stadium)
     label = STATUS_LABEL[shown]
     name = stadium.get("name") or ""
@@ -277,6 +352,7 @@ def render_page(stadium: dict, rows: list[dict], link_ids: set[int]) -> str:
         "unknown": ("#9a7208", "#fff6d8", "#ead48a"),
     }
     fg, bg, border = conclusion_styles[shown]
+    affiliate_html = affiliate_block(shown, affiliate_id)
 
     return f"""<!DOCTYPE html>
 <html lang="ja">
@@ -361,6 +437,61 @@ def render_page(stadium: dict, rows: list[dict], link_ids: set[int]) -> str:
       margin: 0;
       padding-left: 1.25rem;
     }}
+    .affiliate-block {{
+      background: #fffdf8;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 1rem 1.1rem 1.15rem;
+      margin-top: 1.25rem;
+    }}
+  .affiliate-block.block {{
+      border-top: 1px solid var(--line);
+      padding-top: 1rem;
+    }}
+    .affiliate-disclosure {{
+      font-size: 0.75rem;
+      color: var(--muted);
+      margin: 0 0 0.5rem;
+    }}
+    .affiliate-block h2 {{
+      margin-top: 0;
+    }}
+    .gear-inline {{
+      margin: 0;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.65rem 1rem;
+    }}
+    .gear-primary {{
+      display: inline-block;
+      background: var(--grass);
+      color: #fff;
+      font-weight: 700;
+      text-decoration: none;
+      padding: 10px 18px;
+      border-radius: 8px;
+    }}
+    .gear-primary:hover {{
+      background: #165f35;
+    }}
+    .gear-text {{
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }}
+    @media (max-width: 600px) {{
+      .gear-inline {{
+        flex-direction: column;
+        align-items: stretch;
+        gap: 0.75rem;
+      }}
+      .gear-primary {{
+        display: block;
+        width: 100%;
+        text-align: center;
+        box-sizing: border-box;
+      }}
+    }}
   </style>
 </head>
 <body>
@@ -368,6 +499,7 @@ def render_page(stadium: dict, rows: list[dict], link_ids: set[int]) -> str:
     <p><a href="{html.escape(MAP_URL)}">← ウレタンバット規制マップ（トップ）</a></p>
     <h1>{html.escape(name)}</h1>
     <p class="conclusion" role="status">ウレタンバット：{html.escape(label)}</p>
+    {affiliate_html}
     <section class="block" aria-labelledby="facts-heading">
       <h2 id="facts-heading">基本情報</h2>
       {"".join(facts) if facts else '<p class="muted">掲載できる基本情報はありません。</p>'}
@@ -375,6 +507,7 @@ def render_page(stadium: dict, rows: list[dict], link_ids: set[int]) -> str:
     {notes_block}
     {f'<section class="block">{extras_block}</section>' if extras_block else ''}
     {nearby_block}
+    {affiliate_html}
     <section class="block">
       <p class="disclaimer">{html.escape(DISCLAIMER)}</p>
     </section>
@@ -402,11 +535,12 @@ def main() -> None:
     )
 
     link_ids = confirmed_ids(rows)
+    affiliate_id = load_rakuten_affiliate_id()
 
     if args.confirmed:
         targets = sorted(confirmed_stadiums(rows), key=lambda r: int(r["id"]))
         for stadium in targets:
-            write_ground_page(stadium, rows, link_ids)
+            write_ground_page(stadium, rows, link_ids, affiliate_id)
         write_sitemap(rows)
         print(f"生成: {len(targets)} 球場ページ ({GROUNDS_DIR.relative_to(ROOT)}/)")
         print(f"生成: {SITEMAP_PATH.relative_to(ROOT)} ({SITEMAP_PATH.stat().st_size} bytes)")
@@ -417,7 +551,7 @@ def main() -> None:
     if stadium is None:
         raise SystemExit(f"id {stadium_id} の球場が見つかりません。")
 
-    out_path = write_ground_page(stadium, rows, link_ids)
+    out_path = write_ground_page(stadium, rows, link_ids, affiliate_id)
     print(f"生成: {out_path.relative_to(ROOT)} ({out_path.stat().st_size} bytes)")
     print(f"球場: id={stadium_id} / {stadium.get('name')}")
 
