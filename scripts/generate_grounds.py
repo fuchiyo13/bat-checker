@@ -34,6 +34,26 @@ DISCLAIMER = (
     "利用者からの報告は、管理者が確認するまで地図へは反映しません。"
 )
 
+ANALYTICS_SNIPPET = """<script async src="https://www.googletagmanager.com/gtm.js?id=GTM-N9P6XCN4"></script>
+<script>
+  window.dataLayer = window.dataLayer || [];
+  function gtag(){dataLayer.push(arguments);}
+  gtag('js', new Date());
+</script>
+"""
+
+AFFILIATE_TRACK_SCRIPT = """<script>
+document.querySelectorAll("[data-affiliate-label]").forEach(function (el) {
+  var label = el.getAttribute("data-affiliate-label");
+  if (!label) return;
+  el.addEventListener("click", function () {
+    if (typeof gtag === "function") {
+      gtag("event", "affiliate_click", { link_label: label });
+    }
+  });
+});
+</script>"""
+
 
 def pin_status(stadium: dict) -> str:
     """Match web/app.js pinStatus (display key prohibited, not forbidden)."""
@@ -90,20 +110,23 @@ def rakuten_url(affiliate_id: str, keyword: str) -> str:
     )
 
 
-def rakuten_link_html(affiliate_id: str, keyword: str, link_text: str, class_name: str) -> str:
+def rakuten_link_html(
+    affiliate_id: str, keyword: str, link_text: str, class_name: str, track_label: str
+) -> str:
     href = html.escape(rakuten_url(affiliate_id, keyword), quote=True)
     return (
         f'<a class="{class_name}" href="{href}" target="_blank" '
-        f'rel="noopener noreferrer sponsored">{html.escape(link_text)}</a>'
+        f'rel="noopener noreferrer sponsored" '
+        f'data-affiliate-label="{html.escape(track_label)}">{html.escape(link_text)}</a>'
     )
 
 
-def modal_rakuten_primary(shown: str) -> tuple[str, str] | None:
-    """Same keywords/text as web/app.js modalRakutenLinks."""
+def modal_rakuten_primary(shown: str) -> tuple[str, str, str] | None:
+    """Same keywords/text/track as web/app.js modalRakutenLinks."""
     if shown == "allowed":
-        return ("軟式 ウレタンバット", "高反発バットを見る")
+        return ("軟式 ウレタンバット", "高反発バットを見る", "rakuten_urethane")
     if shown == "prohibited":
-        return ("軟式 金属バット", "金属バットを見る")
+        return ("軟式 金属バット", "金属バットを見る", "rakuten_metal")
     return None
 
 
@@ -122,12 +145,12 @@ def affiliate_block(shown: str, affiliate_id: str) -> str:
     primary = modal_rakuten_primary(shown)
     if not heading or not primary:
         return ""
-    primary_keyword, primary_text = primary
-    wood_keyword, wood_text = "軟式 木製バット", "木製バット"
+    primary_keyword, primary_text, primary_track = primary
+    wood_keyword, wood_text, wood_track = "軟式 木製バット", "木製バット", "rakuten_wood"
     links = (
         f'<p class="gear-inline">'
-        f"{rakuten_link_html(affiliate_id, primary_keyword, primary_text, 'gear-primary')} "
-        f"{rakuten_link_html(affiliate_id, wood_keyword, wood_text, 'gear-text')}"
+        f"{rakuten_link_html(affiliate_id, primary_keyword, primary_text, 'gear-primary', primary_track)} "
+        f"{rakuten_link_html(affiliate_id, wood_keyword, wood_text, 'gear-text', wood_track)}"
         f"</p>"
     )
     return (
@@ -357,6 +380,7 @@ def render_page(stadium: dict, rows: list[dict], link_ids: set[int], affiliate_i
     return f"""<!DOCTYPE html>
 <html lang="ja">
 <head>
+{ANALYTICS_SNIPPET}
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(title)}</title>
@@ -512,6 +536,7 @@ def render_page(stadium: dict, rows: list[dict], link_ids: set[int], affiliate_i
       <p class="disclaimer">{html.escape(DISCLAIMER)}</p>
     </section>
   </main>
+{AFFILIATE_TRACK_SCRIPT}
 </body>
 </html>
 """
