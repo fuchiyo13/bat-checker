@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Generate a single ground detail page from web/stadiums.json (prototype)."""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import math
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+STADIUMS_PATH = ROOT / "web" / "stadiums.json"
+GROUNDS_DIR = ROOT / "web" / "grounds"
+SITEMAP_PATH = ROOT / "web" / "sitemap.xml"
+SITE_ORIGIN = "https://bat-checker.netlify.app"
+MAP_URL = "/"
+EXPECTED_TOTAL = 510
+EXPECTED_COUNTS = {"allowed": 108, "prohibited": 75, "unknown": 327}
+
+STATUS_LABEL = {
+    "allowed": "使用可能",
+    "prohibited": "使用不可",
+    "unknown": "情報なし",
+}
+
+DISCLAIMER = (
+    "掲載は施設の公開案内に基づく参考情報です。"
+    "ローカルルールは変わるので、試合前に必ず施設へ確認してください。"
+    "利用者からの報告は、管理者が確認するまで地図へは反映しません。"
+)
+
+
+def pin_status(stadium: dict) -> str:
+    """Match web/app.js pinStatus (display key prohibited, not forbidden)."""
+    raw = str(stadium.get("status") or stadium.get("bat_status") or "unknown").lower()
+    if raw == "allowed":
+        return "allowed"
+    if raw in ("forbidden", "prohibited"):
+        return "prohibited"
+    return "unknown"
+
+
+def stadium_notes(stadium: dict) -> str:
+    notes = stadium.get("notes")
+    if notes is not None and str(notes).strip() != "":
+        return str(notes).strip()
+    note = stadium.get("note")
+    if note is not None and str(note).strip() != "":
+        return str(note).strip()
+    return ""
+
+
+def place_label(stadium: dict) -> str:
+    area = stadium.get("area") or ""
+    area_category = stadium.get("area_category") or ""
+    if area and area != area_category:
+        return f"{area_category} {area}".strip()
+    return area_category or area or ""
+
+
+def has_value(value: object) -> bool:
+    if value is None:
+        return False
+    return str(value).strip() != ""
+
+
+def load_stadiums() -> list[dict]:
+    with STADIUMS_PATH.open(encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, list):
+        raise SystemExit("stadiums.json must be a JSON array.")
+    return data
+
+
+def count_by_pin_status(rows: list[dict]) -> dict[str, int]:
+    counts = {"allowed": 0, "prohibited": 0, "unknown": 0}
+    for row in rows:
+        key = pin_status(row)
+        counts[key] += 1
+    return counts
+
+
+def verify_counts(rows: list[dict]) -> dict[str, int]:
+    counts = count_by_pin_status(rows)
+    total = len(rows)
+    if total != EXPECTED_TOTAL or counts != EXPECTED_COUNTS:
+        print("件数チェック失敗: 生成を中止します。", file=sys.stderr)
+        print(f"  合計: {total} (期待 {EXPECTED_TOTAL})", file=sys.stderr)
+        print(
+            f"  使用可能: {counts['allowed']} (期待 {EXPECTED_COUNTS['allowed']})",
+            file=sys.stderr,
+        )
+        print(
+            f"  使用不可: {counts['prohibited']} (期待 {EXPECTED_COUNTS['prohibited']})",
+            file=sys.stderr,
+        )
+        print(
+            f"  情報なし: {counts['unknown']} (期待 {EXPECTED_COUNTS['unknown']})",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    return counts
+
+
+def confirmed_ids(rows: list[dict]) -> set[int]:
+    return {
+        int(row["id"])
+        for row in rows
+        if pin_status(row) in ("allowed", "prohibited")
+    }
+
+
+def confirmed_stadiums(rows: list[dict]) -> list[dict]:
+    return [row for row in rows if pin_status(row) in ("allowed", "prohibited")]
+
+
+def pick_default_id(rows: list[dict]) -> int:
+    for row in sorted(rows, key=lambda r: int(r["id"])):
+        if pin_status(row) != "allowed":
+            continue
+        if all(has_value(row.get(k)) for k in ("access", "parking", "dimensions")):
+            return int(row["id"])
+    raise SystemExit("自動選択に該当する球場がありません。")
+
+
+def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dlat = math.radians(lat2 - lat1)
+    dlng = math.radians(lng2 - lng1)
+    a = math.sin(dlat / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlng / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+def nearby_stadiums(rows: list[dict], target: dict, limit: int = 3) -> list[tuple[float, dict]]:
+    tid = int(target["id"])
+    lat, lng = target.get("lat"), target.get("lng")
+    if lat is None or lng is None:
+        return []
+    scored: list[tuple[float, dict]] = []
+    for row in rows:
+        if int(row["id"]) == tid:
+            continue
+        if row.get("lat") is None or row.get("lng") is None:
+            continue
+        dist = haversine_km(float(lat), float(lng), float(row["lat"]), float(row["lng"]))
+        scored.append((dist, row))
+    scored.sort(key=lambda item: item[0])
+    return scored[:limit]
+
+
+def canonical_url(stadium_id: int) -> str:
+    return f"{SITE_ORIGIN}/grounds/{stadium_id}/"
+
+
+def fact_row(label: str, value: str) -> str:
+    return (
+        f'<p class="fact"><span>{html.escape(label)}</span>'
+        f"{html.escape(value)}</p>"
+    )
+
+
+def build_json_ld(stadium: dict) -> str:
+    payload: dict = {
+        "@context": "https://schema.org",
+        "@type": "SportsActivityLocation",
+        "name": stadium.get("name") or "",
+    }
+    if has_value(stadium.get("address")):
+        payload["address"] = stadium["address"]
+    lat, lng = stadium.get("lat"), stadium.get("lng")
+    if lat is not None and lng is not None:
+        payload["geo"] = {
+            "@type": "GeoCoordinates",
+            "latitude": lat,
+            "longitude": lng,
+        }
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def nearby_item(dist: float, row: dict, link_ids: set[int]) -> str:
+    rid = int(row["id"])
+    name = html.escape(row.get("name") or "")
+    status_label = html.escape(STATUS_LABEL[pin_status(row)])
+    text = f"{name}（{status_label}）・{dist:.1f}km"
+    if rid in link_ids:
+        return f'<li><a href="../{rid}/">{text}</a></li>'
+    return f'<li>{text}</li>'
+
+
+def write_ground_page(stadium: dict, rows: list[dict], link_ids: set[int]) -> Path:
+    stadium_id = int(stadium["id"])
+    out_dir = GROUNDS_DIR / str(stadium_id)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "index.html"
+    out_path.write_text(render_page(stadium, rows, link_ids), encoding="utf-8")
+    return out_path
+
+
+def sitemap_lastmod(stadium: dict) -> str | None:
+    if not has_value(stadium.get("as_of")):
+        return None
+    return str(stadium["as_of"]).strip()
+
+
+def write_sitemap(rows: list[dict]) -> None:
+    confirmed = sorted(confirmed_stadiums(rows), key=lambda r: int(r["id"]))
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+        f"  <url><loc>{SITE_ORIGIN}/</loc></url>",
+    ]
+    for stadium in confirmed:
+        stadium_id = int(stadium["id"])
+        loc = html.escape(canonical_url(stadium_id), quote=True)
+        lastmod = sitemap_lastmod(stadium)
+        if lastmod:
+            lines.append(f"  <url><loc>{loc}</loc><lastmod>{html.escape(lastmod)}</lastmod></url>")
+        else:
+            lines.append(f"  <url><loc>{loc}</loc></url>")
+    lines.append("</urlset>")
+    SITEMAP_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def render_page(stadium: dict, rows: list[dict], link_ids: set[int]) -> str:
+    shown = pin_status(stadium)
+    label = STATUS_LABEL[shown]
+    name = stadium.get("name") or ""
+    area_line = place_label(stadium)
+    title_area = stadium.get("area_category") or stadium.get("area") or ""
+    stadium_id = int(stadium["id"])
+    title = f"{name}のウレタンバット使用可否｜{title_area}"
+    description = f"{name}（{title_area}）の高反発（ウレタン）バットは{label}です。{DISCLAIMER[:40]}…"
+    page_url = canonical_url(stadium_id)
+
+    facts: list[str] = []
+    if has_value(stadium.get("address")):
+        facts.append(fact_row("住所", str(stadium["address"]).strip()))
+    if has_value(area_line):
+        facts.append(fact_row("エリア", area_line))
+    if has_value(stadium.get("access")):
+        facts.append(fact_row("アクセス", str(stadium["access"]).strip()))
+    if has_value(stadium.get("parking")):
+        facts.append(fact_row("駐車場", str(stadium["parking"]).strip()))
+    if has_value(stadium.get("dimensions")):
+        facts.append(fact_row("両翼・広さ", str(stadium["dimensions"]).strip()))
+
+    notes = stadium_notes(stadium)
+    notes_block = (
+        f'<section class="block"><h2>メモ</h2><p class="note">{html.escape(notes)}</p></section>'
+        if notes
+        else ""
+    )
+
+    extras: list[str] = []
+    if has_value(stadium.get("official_url")):
+        url = html.escape(str(stadium["official_url"]).strip(), quote=True)
+        extras.append(
+            f'<p><a href="{url}" rel="noopener noreferrer" target="_blank">公式情報</a></p>'
+        )
+    if has_value(stadium.get("as_of")):
+        extras.append(f'<p class="muted">確認時点 {html.escape(str(stadium["as_of"]).strip())}</p>')
+    extras_block = "\n".join(extras)
+
+    nearby = nearby_stadiums(rows, stadium)
+    if nearby:
+        items = "\n".join(nearby_item(dist, row, link_ids) for dist, row in nearby)
+        nearby_block = f'<section class="block"><h2>近隣の球場</h2><ul>{items}</ul></section>'
+    else:
+        nearby_block = ""
+
+    conclusion_styles = {
+        "allowed": ("#1c7a43", "#e7f5ec", "#b7dec6"),
+        "prohibited": ("#c44736", "#fde8e4", "#f0c2ba"),
+        "unknown": ("#9a7208", "#fff6d8", "#ead48a"),
+    }
+    fg, bg, border = conclusion_styles[shown]
+
+    return f"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{html.escape(title)}</title>
+  <meta name="description" content="{html.escape(description)}">
+  <link rel="canonical" href="{html.escape(page_url, quote=True)}">
+  <meta property="og:title" content="{html.escape(title)}">
+  <meta property="og:description" content="{html.escape(description)}">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="{html.escape(page_url, quote=True)}">
+  <script type="application/ld+json">{build_json_ld(stadium)}</script>
+  <style>
+    :root {{
+      --grass: #1c7a43;
+      --clay: #c44736;
+      --ink: #1d1a16;
+      --muted: #5e584f;
+      --paper: #f3efe4;
+      --line: #e4dccb;
+    }}
+    body {{
+      margin: 0;
+      font-family: "Hiragino Sans", "Yu Gothic", sans-serif;
+      color: var(--ink);
+      background: var(--paper);
+      line-height: 1.6;
+    }}
+    main {{
+      max-width: 40rem;
+      margin: 0 auto;
+      padding: 1.5rem 1.25rem 2.5rem;
+    }}
+    a {{ color: var(--grass); }}
+    .conclusion {{
+      margin: 0.75rem 0 1.25rem;
+      padding: 0.75rem 1rem;
+      border: 1px solid {border};
+      border-radius: 0.5rem;
+      background: {bg};
+      color: {fg};
+      font-weight: 700;
+    }}
+    .fact span {{
+      display: block;
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-bottom: 0.15rem;
+    }}
+    .fact {{
+      margin: 0.65rem 0;
+    }}
+    .block {{
+      margin-top: 1.5rem;
+      padding-top: 1rem;
+      border-top: 1px solid var(--line);
+    }}
+    h1 {{
+      font-size: 1.5rem;
+      margin: 0 0 0.25rem;
+      line-height: 1.35;
+    }}
+    h2 {{
+      font-size: 1.05rem;
+      margin: 0 0 0.75rem;
+    }}
+    .disclaimer {{
+      font-size: 0.85rem;
+      color: var(--muted);
+    }}
+    .muted {{
+      color: var(--muted);
+      font-size: 0.9rem;
+    }}
+    .note {{
+      margin: 0;
+      white-space: pre-wrap;
+    }}
+    ul {{
+      margin: 0;
+      padding-left: 1.25rem;
+    }}
+  </style>
+</head>
+<body>
+  <main>
+    <p><a href="{html.escape(MAP_URL)}">← ウレタンバット規制マップ（トップ）</a></p>
+    <h1>{html.escape(name)}</h1>
+    <p class="conclusion" role="status">ウレタンバット：{html.escape(label)}</p>
+    <section class="block" aria-labelledby="facts-heading">
+      <h2 id="facts-heading">基本情報</h2>
+      {"".join(facts) if facts else '<p class="muted">掲載できる基本情報はありません。</p>'}
+    </section>
+    {notes_block}
+    {f'<section class="block">{extras_block}</section>' if extras_block else ''}
+    {nearby_block}
+    <section class="block">
+      <p class="disclaimer">{html.escape(DISCLAIMER)}</p>
+    </section>
+  </main>
+</body>
+</html>
+"""
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate web/grounds/<id>/index.html")
+    parser.add_argument("--id", type=int, help="Stadium id to generate (default: auto-pick)")
+    parser.add_argument(
+        "--confirmed",
+        action="store_true",
+        help="Generate all allowed/prohibited stadium pages and web/sitemap.xml",
+    )
+    args = parser.parse_args()
+
+    rows = load_stadiums()
+    counts = verify_counts(rows)
+    print(
+        f"件数チェック OK: 合計 {len(rows)} / "
+        f"使用可能 {counts['allowed']} / 使用不可 {counts['prohibited']} / 情報なし {counts['unknown']}"
+    )
+
+    link_ids = confirmed_ids(rows)
+
+    if args.confirmed:
+        targets = sorted(confirmed_stadiums(rows), key=lambda r: int(r["id"]))
+        for stadium in targets:
+            write_ground_page(stadium, rows, link_ids)
+        write_sitemap(rows)
+        print(f"生成: {len(targets)} 球場ページ ({GROUNDS_DIR.relative_to(ROOT)}/)")
+        print(f"生成: {SITEMAP_PATH.relative_to(ROOT)} ({SITEMAP_PATH.stat().st_size} bytes)")
+        return
+
+    stadium_id = args.id if args.id is not None else pick_default_id(rows)
+    stadium = next((r for r in rows if int(r["id"]) == stadium_id), None)
+    if stadium is None:
+        raise SystemExit(f"id {stadium_id} の球場が見つかりません。")
+
+    out_path = write_ground_page(stadium, rows, link_ids)
+    print(f"生成: {out_path.relative_to(ROOT)} ({out_path.stat().st_size} bytes)")
+    print(f"球場: id={stadium_id} / {stadium.get('name')}")
+
+
+if __name__ == "__main__":
+    main()

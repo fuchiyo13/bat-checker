@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://bat-checker.netlify.app/sitemap.xml

@@ -525,6 +525,7 @@ function openDetail(id) {
     ${stadium.address ? `<p class="detail-area">${escapeHtml(stadium.address)}</p>` : ""}
     ${stadium.as_of ? `<p class="detail-area">確認時点 ${escapeHtml(stadium.as_of)}</p>` : ""}
     ${directions ? `<div class="detail-actions">${directions}</div>` : ""}
+    ${shown !== "unknown" ? `<div class="detail-actions"><a href="/grounds/${escapeHtml(stadium.id)}/">球場ページを開く</a></div>` : ""}
     <div class="affiliate-banner">
       <p class="affiliate-disclosure">広告</p>
       <p class="affiliate-lead">${escapeHtml(affiliateLead(stadium))}</p>
