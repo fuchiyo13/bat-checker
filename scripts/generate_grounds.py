@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 STADIUMS_PATH = ROOT / "web" / "stadiums.json"
 APP_JS_PATH = ROOT / "web" / "app.js"
 GROUNDS_DIR = ROOT / "web" / "grounds"
+AREAS_DIR = ROOT / "web" / "areas"
 SITEMAP_PATH = ROOT / "web" / "sitemap.xml"
 SITE_ORIGIN = "https://bat-checker.netlify.app"
 MAP_URL = "/"
@@ -92,6 +93,279 @@ def has_value(value: object) -> bool:
 def js_uri_component(value: str) -> str:
     """Match JavaScript encodeURIComponent (RFC 3986 subset)."""
     return quote(value, safe="-_.!~*'()")
+
+
+def load_areas_from_app_js() -> list[str]:
+    text = APP_JS_PATH.read_text(encoding="utf-8")
+    match = re.search(r"const\s+AREAS\s*=\s*\[(.*?)\];", text, re.S)
+    if not match:
+        raise SystemExit("web/app.js から AREAS を読み取れません。")
+    return re.findall(r'"([^"]+)"', match.group(1))
+
+
+def build_area_catalog(rows: list[dict]) -> list[tuple[int, str]]:
+    names = sorted({str(row["area_category"]) for row in rows if has_value(row.get("area_category"))})
+    return [(index + 1, name) for index, name in enumerate(names)]
+
+
+def area_number_by_name(catalog: list[tuple[int, str]]) -> dict[str, int]:
+    return {name: number for number, name in catalog}
+
+
+def verify_area_catalog(rows: list[dict], catalog: list[tuple[int, str]]) -> None:
+    app_areas = set(load_areas_from_app_js())
+    json_areas = {name for _, name in catalog}
+    if app_areas != json_areas:
+        print("警告: AREAS と area_category の集合が一致しません。", file=sys.stderr)
+        if app_areas - json_areas:
+            print(f"  AREASのみ: {sorted(app_areas - json_areas)}", file=sys.stderr)
+        if json_areas - app_areas:
+            print(f"  JSONのみ: {sorted(json_areas - app_areas)}", file=sys.stderr)
+    assigned: set[int] = set()
+    for row in rows:
+        name = row.get("area_category")
+        if not has_value(name):
+            raise SystemExit("area_category が空の球場があります。")
+        if name not in json_areas:
+            raise SystemExit(f"未定義の area_category: {name}")
+        assigned.add(int(row["id"]))
+    if len(assigned) != len(rows):
+        raise SystemExit("area_category による球場の割り当てが重複しています。")
+
+
+def area_counts(rows: list[dict], area_name: str) -> dict[str, int]:
+    subset = [row for row in rows if row.get("area_category") == area_name]
+    counts = {"total": len(subset), "allowed": 0, "prohibited": 0, "unknown": 0}
+    for row in subset:
+        counts[pin_status(row)] += 1
+    return counts
+
+
+def area_canonical_url(area_number: int) -> str:
+    return f"{SITE_ORIGIN}/areas/{area_number}/"
+
+
+def areas_index_canonical_url() -> str:
+    return f"{SITE_ORIGIN}/areas/"
+
+
+def shared_page_css() -> str:
+    return """
+    :root {
+      --grass: #1c7a43;
+      --clay: #c44736;
+      --ink: #1d1a16;
+      --muted: #5e584f;
+      --paper: #f3efe4;
+      --line: #e4dccb;
+    }
+    body {
+      margin: 0;
+      font-family: "Hiragino Sans", "Yu Gothic", sans-serif;
+      color: var(--ink);
+      background: var(--paper);
+      line-height: 1.6;
+    }
+    main {
+      max-width: 40rem;
+      margin: 0 auto;
+      padding: 1.5rem 1.25rem 2.5rem;
+    }
+    a { color: var(--grass); }
+    .fact span {
+      display: block;
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-bottom: 0.15rem;
+    }
+    .fact {
+      margin: 0.65rem 0;
+    }
+    .block {
+      margin-top: 1.5rem;
+      padding-top: 1rem;
+      border-top: 1px solid var(--line);
+    }
+    h1 {
+      font-size: 1.5rem;
+      margin: 0 0 0.25rem;
+      line-height: 1.35;
+    }
+    h2 {
+      font-size: 1.05rem;
+      margin: 0 0 0.75rem;
+    }
+    .disclaimer {
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    .muted {
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    ul {
+      margin: 0;
+      padding-left: 1.25rem;
+    }
+    .summary {
+      margin: 0.75rem 0 0;
+      padding: 0.75rem 1rem;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fffdf8;
+    }
+"""
+
+
+def stadium_row_html(stadium: dict, link_ids: set[int]) -> str:
+    name = html.escape(stadium.get("name") or "")
+    status = html.escape(STATUS_LABEL[pin_status(stadium)])
+    stadium_id = int(stadium["id"])
+    if stadium_id in link_ids:
+        return f'<li><a href="/grounds/{stadium_id}/">{name}（{status}）</a></li>'
+    return f"<li>{name}（{status}）</li>"
+
+
+def render_area_page(
+    area_number: int,
+    area_name: str,
+    rows: list[dict],
+    link_ids: set[int],
+) -> str:
+    counts = area_counts(rows, area_name)
+    title = f"{area_name}の草野球場 ウレタンバット使用可否一覧"
+    description = (
+        f"{area_name}の草野球場{counts['total']}件。"
+        f"使用可能{counts['allowed']}・使用不可{counts['prohibited']}・"
+        f"情報なし{counts['unknown']}。"
+        f"高反発バットの可否をエリア別に一覧できます。"
+    )
+    page_url = area_canonical_url(area_number)
+    subset = [row for row in rows if row.get("area_category") == area_name]
+    sections: list[str] = []
+    for status_key, heading in (
+        ("allowed", "使用可能"),
+        ("prohibited", "使用不可"),
+        ("unknown", "情報なし"),
+    ):
+        group = sorted(
+            [row for row in subset if pin_status(row) == status_key],
+            key=lambda row: (row.get("name") or ""),
+        )
+        if not group:
+            sections.append(
+                f'<section class="block"><h2>{html.escape(heading)}</h2>'
+                f'<p class="muted">該当する球場はありません。</p></section>'
+            )
+            continue
+        items = "\n".join(stadium_row_html(row, link_ids) for row in group)
+        sections.append(
+            f'<section class="block"><h2>{html.escape(heading)}（{len(group)}件）</h2>'
+            f"<ul>{items}</ul></section>"
+        )
+    summary = (
+        f"全{counts['total']}件／"
+        f"使用可能{counts['allowed']}／"
+        f"使用不可{counts['prohibited']}／"
+        f"情報なし{counts['unknown']}"
+    )
+    return f"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+{ANALYTICS_SNIPPET}
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{html.escape(title)}</title>
+  <meta name="description" content="{html.escape(description)}">
+  <link rel="canonical" href="{html.escape(page_url, quote=True)}">
+  <meta property="og:title" content="{html.escape(title)}">
+  <meta property="og:description" content="{html.escape(description)}">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="{html.escape(page_url, quote=True)}">
+  <style>{shared_page_css()}</style>
+</head>
+<body>
+  <main>
+    <p><a href="{html.escape(MAP_URL)}">← ウレタンバット規制マップ（トップ）</a></p>
+    <h1>{html.escape(title)}</h1>
+    <p class="summary">{html.escape(summary)}</p>
+    {"".join(sections)}
+    <section class="block">
+      <p><a href="/areas/">← エリア別 球場一覧（索引）</a></p>
+      <p class="disclaimer">{html.escape(DISCLAIMER)}</p>
+    </section>
+  </main>
+</body>
+</html>
+"""
+
+
+def render_areas_index(rows: list[dict], catalog: list[tuple[int, str]]) -> str:
+    title = "エリア別 球場一覧"
+    total = len(rows)
+    description = (
+        f"首都圏草野球場{total}件を{len(catalog)}エリア別に一覧。"
+        f"ウレタンバット使用可否マップ。"
+    )
+    page_url = areas_index_canonical_url()
+    items: list[str] = []
+    for number, name in catalog:
+        counts = area_counts(rows, name)
+        line = (
+            f"{counts['total']}件"
+            f"（使用可能{counts['allowed']}・使用不可{counts['prohibited']}"
+            f"・情報なし{counts['unknown']}）"
+        )
+        items.append(
+            f'<li><a href="/areas/{number}/">{html.escape(name)}</a>'
+            f'<span class="muted"> — {html.escape(line)}</span></li>'
+        )
+    return f"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+{ANALYTICS_SNIPPET}
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{html.escape(title)}</title>
+  <meta name="description" content="{html.escape(description)}">
+  <link rel="canonical" href="{html.escape(page_url, quote=True)}">
+  <meta property="og:title" content="{html.escape(title)}">
+  <meta property="og:description" content="{html.escape(description)}">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="{html.escape(page_url, quote=True)}">
+  <style>{shared_page_css()}
+    .area-list li {{
+      margin: 0.55rem 0;
+    }}
+  </style>
+</head>
+<body>
+  <main>
+    <p><a href="{html.escape(MAP_URL)}">← ウレタンバット規制マップ（トップ）</a></p>
+    <h1>{html.escape(title)}</h1>
+    <ul class="area-list">
+      {"".join(items)}
+    </ul>
+    <section class="block">
+      <p class="disclaimer">{html.escape(DISCLAIMER)}</p>
+    </section>
+  </main>
+</body>
+</html>
+"""
+
+
+def write_area_pages(rows: list[dict], catalog: list[tuple[int, str]], link_ids: set[int]) -> int:
+    AREAS_DIR.mkdir(parents=True, exist_ok=True)
+    for number, name in catalog:
+        out_dir = AREAS_DIR / str(number)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "index.html").write_text(
+            render_area_page(number, name, rows, link_ids),
+            encoding="utf-8",
+        )
+    (AREAS_DIR / "index.html").write_text(render_areas_index(rows, catalog), encoding="utf-8")
+    return len(catalog) + 1
 
 
 def load_rakuten_affiliate_id() -> str:
@@ -287,13 +561,20 @@ def nearby_item(dist: float, row: dict, link_ids: set[int]) -> str:
 
 
 def write_ground_page(
-    stadium: dict, rows: list[dict], link_ids: set[int], affiliate_id: str
+    stadium: dict,
+    rows: list[dict],
+    link_ids: set[int],
+    affiliate_id: str,
+    area_numbers: dict[str, int],
 ) -> Path:
     stadium_id = int(stadium["id"])
     out_dir = GROUNDS_DIR / str(stadium_id)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "index.html"
-    out_path.write_text(render_page(stadium, rows, link_ids, affiliate_id), encoding="utf-8")
+    out_path.write_text(
+        render_page(stadium, rows, link_ids, affiliate_id, area_numbers),
+        encoding="utf-8",
+    )
     return out_path
 
 
@@ -303,13 +584,18 @@ def sitemap_lastmod(stadium: dict) -> str | None:
     return str(stadium["as_of"]).strip()
 
 
-def write_sitemap(rows: list[dict]) -> None:
+def write_sitemap(rows: list[dict], catalog: list[tuple[int, str]]) -> None:
     confirmed = sorted(confirmed_stadiums(rows), key=lambda r: int(r["id"]))
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
         f"  <url><loc>{SITE_ORIGIN}/</loc></url>",
+        f"  <url><loc>{html.escape(areas_index_canonical_url(), quote=True)}</loc></url>",
     ]
+    for number, _name in catalog:
+        lines.append(
+            f"  <url><loc>{html.escape(area_canonical_url(number), quote=True)}</loc></url>"
+        )
     for stadium in confirmed:
         stadium_id = int(stadium["id"])
         loc = html.escape(canonical_url(stadium_id), quote=True)
@@ -322,7 +608,13 @@ def write_sitemap(rows: list[dict]) -> None:
     SITEMAP_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def render_page(stadium: dict, rows: list[dict], link_ids: set[int], affiliate_id: str) -> str:
+def render_page(
+    stadium: dict,
+    rows: list[dict],
+    link_ids: set[int],
+    affiliate_id: str,
+    area_numbers: dict[str, int],
+) -> str:
     shown = pin_status(stadium)
     label = STATUS_LABEL[shown]
     name = stadium.get("name") or ""
@@ -376,6 +668,14 @@ def render_page(stadium: dict, rows: list[dict], link_ids: set[int], affiliate_i
     }
     fg, bg, border = conclusion_styles[shown]
     affiliate_html = affiliate_block(shown, affiliate_id)
+    area_category = stadium.get("area_category") or ""
+    area_number = area_numbers.get(area_category, 0)
+    area_nav = ""
+    if area_number:
+        area_nav = (
+            f'<p class="muted"><a href="/areas/{area_number}/">'
+            f"{html.escape(area_category)}の球場一覧</a></p>"
+        )
 
     return f"""<!DOCTYPE html>
 <html lang="ja">
@@ -522,6 +822,7 @@ def render_page(stadium: dict, rows: list[dict], link_ids: set[int], affiliate_i
   <main>
     <p><a href="{html.escape(MAP_URL)}">← ウレタンバット規制マップ（トップ）</a></p>
     <h1>{html.escape(name)}</h1>
+    {area_nav}
     <p class="conclusion" role="status">ウレタンバット：{html.escape(label)}</p>
     {affiliate_html}
     <section class="block" aria-labelledby="facts-heading">
@@ -561,14 +862,31 @@ def main() -> None:
 
     link_ids = confirmed_ids(rows)
     affiliate_id = load_rakuten_affiliate_id()
+    catalog = build_area_catalog(rows)
+    area_numbers = area_number_by_name(catalog)
+    verify_area_catalog(rows, catalog)
 
     if args.confirmed:
         targets = sorted(confirmed_stadiums(rows), key=lambda r: int(r["id"]))
         for stadium in targets:
-            write_ground_page(stadium, rows, link_ids, affiliate_id)
-        write_sitemap(rows)
+            write_ground_page(stadium, rows, link_ids, affiliate_id, area_numbers)
+        area_pages = write_area_pages(rows, catalog, link_ids)
+        total_on_areas = sum(area_counts(rows, name)["total"] for _, name in catalog)
+        if total_on_areas != len(rows):
+            raise SystemExit(
+                f"エリア一覧の球場数が一致しません: {total_on_areas} != {len(rows)}"
+            )
+        write_sitemap(rows, catalog)
         print(f"生成: {len(targets)} 球場ページ ({GROUNDS_DIR.relative_to(ROOT)}/)")
-        print(f"生成: {SITEMAP_PATH.relative_to(ROOT)} ({SITEMAP_PATH.stat().st_size} bytes)")
+        print(f"生成: {area_pages} エリアページ ({AREAS_DIR.relative_to(ROOT)}/)")
+        for number, name in catalog:
+            c = area_counts(rows, name)
+            print(
+                f"  エリア {number}: {name} — {c['total']}件 "
+                f"(可{c['allowed']} / 不可{c['prohibited']} / 不明{c['unknown']})"
+            )
+        url_count = len(re.findall(r"<loc>", SITEMAP_PATH.read_text(encoding="utf-8")))
+        print(f"生成: {SITEMAP_PATH.relative_to(ROOT)} ({url_count} URLs)")
         return
 
     stadium_id = args.id if args.id is not None else pick_default_id(rows)
@@ -576,7 +894,7 @@ def main() -> None:
     if stadium is None:
         raise SystemExit(f"id {stadium_id} の球場が見つかりません。")
 
-    out_path = write_ground_page(stadium, rows, link_ids, affiliate_id)
+    out_path = write_ground_page(stadium, rows, link_ids, affiliate_id, area_numbers)
     print(f"生成: {out_path.relative_to(ROOT)} ({out_path.stat().st_size} bytes)")
     print(f"球場: id={stadium_id} / {stadium.get('name')}")
 
